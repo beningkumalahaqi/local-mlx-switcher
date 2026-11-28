@@ -1,0 +1,55 @@
+# LocalMLX
+
+Weights and Python runtime never go in git — this repo is the code only.
+
+# Python environment (built locally, ~490 MB)
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.python-version
+
+# Model weights (multi-GB, downloaded or converted locally)
+models/
+*.safetensors
+*.gguf
+*.bin
+*.npz
+
+# Runtime state: pid file, server log, saved settings
+.run/
+*.log
+
+# Build output
+build/
+dist/
+*.app/
+DerivedData/
+.swiftpm/
+xcuserdata/
+*.xcworkspace
+*.xcodeproj
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Icon?
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# Editors and tools
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local overrides and secrets
+.env
+.env.*
+!.env.example
+*.local

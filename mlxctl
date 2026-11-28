@@ -1,0 +1,359 @@
+#!/bin/bash
+# mlxctl — start/stop the local MLX server and pick its model.
+#
+# Everything lives in this project: .venv/ and models/*/. The menu bar app,
+# the CLI and any agent all drive this one script.
+#
+# Optional environment overrides:
+#   MLX_HOME   project root holding .venv/ and models/  (default: this folder)
+#   MLX_PORT   server port                              (default: 8080)
+#   MLX_STATE  directory for pid/log/settings           (default: <this folder>/.run)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MLX_HOME="${MLX_HOME:-$SCRIPT_DIR}"
+MODELS_DIR="$MLX_HOME/models"
+PORT="${MLX_PORT:-8080}"
+HOST="127.0.0.1"
+STATE_DIR="${MLX_STATE:-$SCRIPT_DIR/.run}"
+
+SERVER_BIN="$MLX_HOME/.venv/bin/mlx_lm.server"
+PID_FILE="$STATE_DIR/server.pid"
+LOG_FILE="$STATE_DIR/server.log"
+SETTINGS_FILE="$STATE_DIR/settings.env"
+BASE_URL="http://$HOST:$PORT"
+
+# Persisted preferences, shared with the menu bar app.
+# shellcheck disable=SC1090
+[ -f "$SETTINGS_FILE" ] && . "$SETTINGS_FILE"
+MLX_MODEL_NAME="${MLX_MODEL_NAME:-}"       # folder name under models/
+MLX_THINKING="${MLX_THINKING:-1}"          # 1 = the model may reason before answering
+MLX_MAX_TOKENS="${MLX_MAX_TOKENS:-131072}" # output cap per request (the model's full context)
+
+# The login shell exports SSL_CERT_FILE pointing at a 2-cert project bundle that
+# Python cannot verify against. Local paths need no network, but keep it sane.
+export SSL_CERT_FILE=/etc/ssl/cert.pem
+
+mkdir -p "$STATE_DIR"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+model_names() {
+  [ -d "$MODELS_DIR" ] || return 0
+  local d
+  for d in "$MODELS_DIR"/*/; do
+    [ -f "$d/config.json" ] || continue
+    basename "$d"
+  done
+}
+
+# Pick the saved model, else the first one present, and remember that choice.
+resolve_model_name() {
+  local names first
+  names="$(model_names)"
+  if [ -z "$names" ]; then
+    printf 'error: no model found in %s (expected a folder with config.json)\n' "$MODELS_DIR" >&2
+    exit 1
+  fi
+
+  if [ -n "$MLX_MODEL_NAME" ]; then
+    case $'\n'"$names"$'\n' in
+      *$'\n'"$MLX_MODEL_NAME"$'\n'*) printf '%s' "$MLX_MODEL_NAME"; return 0 ;;
+    esac
+  fi
+
+  first="${names%%$'\n'*}"
+  MLX_MODEL_NAME="$first"
+  write_settings
+  printf '%s' "$first"
+}
+
+model_dir() { printf '%s/models/%s' "$MLX_HOME" "$(resolve_model_name)"; }
+
+thinking_label() { [ "$MLX_THINKING" = "1" ] && echo on || echo off; }
+
+thinking_json() {
+  if [ "$MLX_THINKING" = "1" ]; then
+    printf '{"enable_thinking": true}'
+  else
+    printf '{"enable_thinking": false}'
+  fi
+}
+
+write_settings() {
+  printf 'MLX_MODEL_NAME=%s\nMLX_THINKING=%s\nMLX_MAX_TOKENS=%s\n' \
+    "$MLX_MODEL_NAME" "$MLX_THINKING" "$MLX_MAX_TOKENS" >"$SETTINGS_FILE"
+}
+
+http_ok() {
+  curl -fsS --max-time 2 "$BASE_URL/health" >/dev/null 2>&1
+}
+
+pid_of() {
+  [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  printf '%s' "$pid"
+}
+
+port_pid() {
+  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1
+}
+
+rss_mb() {
+  local pid="$1" kb
+  kb="$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ')" || return 1
+  [ -n "$kb" ] && echo $((kb / 1024)) || return 1
+}
+
+free_mb() {
+  vm_stat | awk '
+    /page size of/ { for (i=1; i<=NF; i++) if ($i=="of") ps=$(i+1) }
+    /Pages free/   { gsub(/[^0-9]/,""); f=$3 }
+    /Pages inactive/{ gsub(/[^0-9]/,""); i=$3 }
+    END { if (ps>0) print int((f+i)*ps/1048576); else print -1 }'
+}
+
+preflight() {
+  local dir
+  dir="$(model_dir)"
+  [ -x "$SERVER_BIN" ] || die "mlx_lm.server not found at $SERVER_BIN (is .venv intact?)"
+  [ -f "$dir/model.safetensors" ] || die "model weights not found in $dir"
+  [ -f "$dir/config.json" ] || die "model config not found in $dir"
+}
+
+cmd_on() {
+  if http_ok; then
+    say "already running on $BASE_URL"
+    return 0
+  fi
+  local stray
+  stray="$(port_pid || true)"
+  if [ -n "$stray" ]; then
+    die "port $PORT is held by pid $stray but $BASE_URL/health does not answer. Refusing to start a second copy."
+  fi
+  preflight
+
+  local free
+  free="$(free_mb)"
+  if [ "$free" -gt 0 ] && [ "$free" -lt 3500 ]; then
+    say "warning: only ${free} MB RAM free; this model peaks near 2.7 GB."
+  fi
+
+  if [ -f "$LOG_FILE" ] && [ "$(stat -f%z "$LOG_FILE")" -gt 10485760 ]; then
+    mv "$LOG_FILE" "$LOG_FILE.1"
+  fi
+
+  say "starting $(resolve_model_name) on $BASE_URL (thinking: $(thinking_label), max tokens: $MLX_MAX_TOKENS) ..."
+  nohup perl -MPOSIX -e 'setsid; exec @ARGV' \
+    "$SERVER_BIN" \
+    --model "$(model_dir)" \
+    --host "$HOST" \
+    --port "$PORT" \
+    --max-tokens "$MLX_MAX_TOKENS" \
+    --chat-template-args "$(thinking_json)" \
+    >>"$LOG_FILE" 2>&1 &
+  echo $! >"$PID_FILE"
+
+  local waited=0
+  while [ "$waited" -lt 180 ]; do
+    if http_ok; then
+      say "running (pid $(pid_of || echo '?'), ${waited}s to load)"
+      return 0
+    fi
+    if ! kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+      tail -15 "$LOG_FILE" >&2 || true
+      rm -f "$PID_FILE"
+      die "server exited during startup (log: $LOG_FILE)"
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  die "server did not become healthy within 180s (log: $LOG_FILE)"
+}
+
+cmd_off() {
+  local pid
+  if pid="$(pid_of)"; then
+    say "stopping pid $pid ..."
+    kill -TERM "$pid" 2>/dev/null || true
+    local waited=0
+    while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 12 ]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      say "grace period expired, forcing"
+      kill -KILL "$pid" 2>/dev/null || true
+      sleep 1
+    fi
+    rm -f "$PID_FILE"
+  else
+    # Not ours or pid file lost: only touch a process that answers our health URL.
+    local stray
+    stray="$(port_pid || true)"
+    if [ -n "$stray" ] && http_ok; then
+      say "pid file missing, stopping listener $stray"
+      kill -TERM "$stray" 2>/dev/null || true
+    fi
+  fi
+  if http_ok; then
+    die "server still answers on $BASE_URL"
+  fi
+  say "stopped"
+}
+
+cmd_status() {
+  local quiet="${1:-}"
+  local pid
+  if pid="$(pid_of)" && http_ok; then
+    if [ "$quiet" = "--quiet" ]; then return 0; fi
+    say "state   : running"
+    say "pid     : $pid"
+    say "memory  : $(rss_mb "$pid" || echo '?') MB RSS"
+    say "endpoint: $BASE_URL/v1  (openai-compatible)"
+    say "model   : $(resolve_model_name)"
+    say "thinking: $(thinking_label)   max tokens: $MLX_MAX_TOKENS"
+    return 0
+  fi
+  if [ "$quiet" = "--quiet" ]; then return 1; fi
+  say "state   : stopped"
+  say "endpoint: $BASE_URL (not listening)"
+  say "model   : $(resolve_model_name)"
+  say "thinking: $(thinking_label)   max tokens: $MLX_MAX_TOKENS"
+  return 1
+}
+
+cmd_toggle() {
+  if http_ok; then cmd_off; else cmd_on; fi
+}
+
+cmd_logs() {
+  [ -f "$LOG_FILE" ] || die "no log yet at $LOG_FILE"
+  tail -n "${2:-40}" "$LOG_FILE"
+}
+
+cmd_models() {
+  local names selected
+  names="$(model_names)"
+  [ -n "$names" ] || die "no model found in $MODELS_DIR"
+  selected="$(resolve_model_name)"
+  while IFS= read -r name; do
+    if [ "$name" = "$selected" ]; then
+      printf '* %s\n' "$name"
+    else
+      printf '  %s\n' "$name"
+    fi
+  done <<<"$names"
+}
+
+cmd_model() {
+  local wanted="${1:-}"
+  [ -n "$wanted" ] || die "usage: $(basename "$0") model <folder-under-models>"
+  case $'\n'"$(model_names)"$'\n' in
+    *$'\n'"$wanted"$'\n'*) ;;
+    *) die "model '$wanted' not found in $MODELS_DIR" ;;
+  esac
+  local was_running=0
+  http_ok && was_running=1
+  MLX_MODEL_NAME="$wanted"
+  write_settings
+  if [ "$was_running" = "1" ]; then
+    say "switching to $wanted — restarting server"
+    cmd_off >/dev/null
+    cmd_on
+  else
+    say "model set to $wanted"
+  fi
+}
+
+cmd_thinking() {
+  case "${1:-status}" in
+    status|"") say "$(thinking_label)"; return 0 ;;
+    on|off) ;;
+    *) die "usage: $(basename "$0") thinking [on|off|status]" ;;
+  esac
+  local was_running=0
+  http_ok && was_running=1
+  MLX_THINKING=$([ "$1" = on ] && echo 1 || echo 0)
+  write_settings
+  if [ "$was_running" = "1" ]; then
+    say "thinking $(thinking_label) — restarting server to apply"
+    cmd_off >/dev/null
+    cmd_on
+  else
+    say "thinking $(thinking_label)"
+  fi
+}
+
+cmd_maxtokens() {
+  local value="${1:-}"
+  if [ -z "$value" ]; then say "$MLX_MAX_TOKENS"; return 0; fi
+  case "$value" in ''|*[!0-9]*) die "max tokens must be a number" ;; esac
+  [ "$value" -ge 1 ] || die "max tokens must be at least 1"
+  local was_running=0
+  http_ok && was_running=1
+  MLX_MAX_TOKENS="$value"
+  write_settings
+  if [ "$was_running" = "1" ]; then
+    say "max tokens $value — restarting server to apply"
+    cmd_off >/dev/null
+    cmd_on
+  else
+    say "max tokens $value"
+  fi
+}
+
+# One line for the menu bar app: state plus preferences, so a poll costs one process.
+cmd_report() {
+  local state="stopped"
+  http_ok && state="running"
+  printf 'state=%s model=%s thinking=%s max_tokens=%s\n' \
+    "$state" "$(resolve_model_name)" "$(thinking_label)" "$MLX_MAX_TOKENS"
+}
+
+cmd_ask() {
+  local prompt="${1:-}"
+  [ -n "$prompt" ] || die "usage: $(basename "$0") ask \"your prompt\""
+  http_ok || die "server is off; run '$(basename "$0") on' first"
+  python3 - "$BASE_URL" "$(model_dir)" "$prompt" "$MLX_MAX_TOKENS" <<'PY'
+import json, sys, urllib.request
+url, model, prompt, max_tokens = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+body = json.dumps({
+    "model": model,
+    "messages": [{"role": "user", "content": prompt}],
+    "max_tokens": max_tokens,
+    "temperature": 0.7,
+}).encode()
+req = urllib.request.Request(url + "/v1/chat/completions", body,
+                             {"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=1800) as r:
+    d = json.load(r)
+print(d["choices"][0]["message"]["content"].strip())
+u = d.get("usage", {})
+print(f"\n[{u.get('completion_tokens')} tokens, {u.get('total_tokens')} total]")
+PY
+}
+
+case "${1:-status}" in
+  on|start)     cmd_on ;;
+  off|stop)     cmd_off ;;
+  toggle)       cmd_toggle ;;
+  status)       cmd_status "${2:-}" ;;
+  logs)         cmd_logs "$@" ;;
+  ask)          shift; cmd_ask "$*" ;;
+  models)       cmd_models ;;
+  model)        shift; cmd_model "${1:-}" ;;
+  thinking)     shift; cmd_thinking "${1:-status}" ;;
+  maxtokens|max-tokens) shift; cmd_maxtokens "${1:-}" ;;
+  report)       cmd_report ;;
+  endpoint)     printf '%s\n' "$BASE_URL" ;;
+  *)
+    say "usage: $(basename "$0") {on|off|toggle|status [--quiet]|logs [n]|ask \"prompt\"|models|model <name>|thinking [on|off]|maxtokens [n]|report|endpoint}"
+    exit 2
+    ;;
+esac
