@@ -167,25 +167,64 @@ mlxctl models                 # list models, * marks the selected one
 mlxctl model <folder-name>    # select a model, restarting if needed
 mlxctl thinking [on|off]      # default thinking for requests
 mlxctl maxtokens [N]          # default output cap
+mlxctl id                     # the exact model string to give a client
 mlxctl ask "your prompt"      # one-shot request through the server
 mlxctl logs [n]               # tail the server log
 ```
 
 ### From anything that speaks OpenAI
 
-Use the model's **absolute path** as the `model` value:
+The server is at `http://127.0.0.1:8080/v1` and speaks the OpenAI chat API. The
+one thing that trips people up is the `model` field, so ask the script for it:
+
+```bash
+mlxctl id
+# /Users/haqi/Projects/local-mlx-switcher/models/gemma-4-e2b-it-4bit
+```
+
+Then paste that exact string into the request:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "'"$PWD"'/models/gemma-4-e2b-it-4bit",
+    "model": "/Users/haqi/Projects/local-mlx-switcher/models/gemma-4-e2b-it-4bit",
     "messages": [{"role": "user", "content": "Explain what machine learning is."}]
   }'
 ```
 
-A short alias such as `"model": "local"` makes `mlx_lm.server` treat the value
-as a Hugging Face repo id and fail with `Repository Not Found`.
+### What to put in `model` (for a harness or client config)
+
+A model **id** here is the **absolute path to the model folder** — the folder
+that holds `config.json`. That is the whole rule.
+
+- Full path, starting at `/`. Example:
+  `/Users/haqi/Projects/local-mlx-switcher/models/gemma-4-e2b-it-4bit`
+- No repo-style alias. `local`, `gemma`, `mlx-community/gemma-4-e2b-it-4bit`, or
+  anything not starting with `/` is read as a Hugging Face repo id and fails
+  with `Repository Not Found`.
+- No trailing slash, no `file://`, no quotes inside the JSON beyond the ones JSON
+  needs.
+- If your harness asks for a display name and a model separately, the display
+  name is free text (`gemma-4-e2b-it-4bit` is fine) but the field it actually
+  sends must be the full path.
+- If the harness runs on another machine, it cannot use this path; it needs the
+  server reachable over the network — change `--host` in `mlxctl` from
+  `127.0.0.1`, and note the model path still refers to this Mac.
+
+Find the path without guessing:
+
+```bash
+mlxctl models     # which model is selected
+mlxctl id         # its full path, ready to paste
+```
+
+**About `$PWD`:** it is a shell variable holding the directory you are standing
+in, so `"$PWD/models/..."` only expands to the right path when your terminal is
+inside this project. It is fine in a script you run from here, useless in a
+config file or a harness field, because nothing expands it there — an app would
+send the literal characters `$PWD`. That is why the docs use either the literal
+path or `mlxctl id`.
 
 ### Thinking, per request
 
@@ -254,4 +293,4 @@ the cache is cold. Watch `.run/server.log` if it seems stuck.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

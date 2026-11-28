@@ -309,6 +309,13 @@ cmd_maxtokens() {
 }
 
 # One line for the menu bar app: state plus preferences, so a poll costs one process.
+cmd_id() {
+  local dir
+  dir="$(model_dir)"
+  [ -n "$dir" ] || die "no model selected; run '$(basename "$0") models'"
+  printf '%s\n' "$dir"
+}
+
 cmd_report() {
   local state="stopped"
   http_ok && state="running"
@@ -351,9 +358,10 @@ case "${1:-status}" in
   thinking)     shift; cmd_thinking "${1:-status}" ;;
   maxtokens|max-tokens) shift; cmd_maxtokens "${1:-}" ;;
   report)       cmd_report ;;
+  id|modelpath) cmd_id ;;
   endpoint)     printf '%s\n' "$BASE_URL" ;;
   *)
-    say "usage: $(basename "$0") {on|off|toggle|status [--quiet]|logs [n]|ask \"prompt\"|models|model <name>|thinking [on|off]|maxtokens [n]|report|endpoint}"
+    say "usage: $(basename "$0") {on|off|toggle|status [--quiet]|logs [n]|ask \"prompt\"|models|model <name>|thinking [on|off]|maxtokens [n]|report|id|endpoint}"
     exit 2
     ;;
 esac
